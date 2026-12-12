@@ -9,7 +9,7 @@ import subtractIcon from './subtractIcon.inline.svg';
 import './index.css';
 
 $(() => (async () => {
-  if (mw.config.get('wgPageName') !== 'Special:BulkMove') {
+  if (mw.config.get('wgTitle') !== 'BulkMove' || mw.config.get('wgNamespaceNumber') !== -1) {
     await mw.loader.using(['mediawiki.util']);
     mw.util.addPortletLink('p-tb', '/Special:BulkMove', '批量移动', 't-bulkmove');
     return;
