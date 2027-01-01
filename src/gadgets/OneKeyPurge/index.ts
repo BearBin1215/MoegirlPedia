@@ -1,6 +1,8 @@
+import { defineAction, defineActionWithToken } from 'types-mediawiki-params/define';
+import type { ApiEditResponse, ApiPurgeResponse } from 'types-mediawiki-response';
 import Snake from '@/components/Snake';
 import { linkList, includeList, categoryMembers } from '@/utils/api';
-import waitInterval from '@/utils/wait';
+import { getPurgeResults, request, runBatches } from './requests';
 import './index.css';
 
 $(() => (async () => {
@@ -18,6 +20,12 @@ $(() => (async () => {
     'oojs-ui',
   ]);
   const api = new mw.Api();
+  let noratelimit = false;
+  try {
+    noratelimit = (await mw.user.getRights()).includes('noratelimit');
+  } catch (_error) {
+    mw.notify('获取用户权限失败，将使用普通用户的请求间隔。', { type: 'warn' });
+  }
   const PAGENAME = mw.config.get('wgNamespaceNumber') === -1
     ? mw.config.get('wgRelevantPageName')
     : mw.config.get('wgPageName');
@@ -29,22 +37,21 @@ $(() => (async () => {
     /** 代码产生意外变化的页面 */
     changeList: string[] = [];
 
-    /** 已完成操作的页面数，成功或发生变化，不含失败 */
-    complete = 0;
-
     /** 进度条 */
     progressBar = new Snake();
 
-    /** 是否正在运行 */
+    /** 是否继续发送新请求；终止后仍需等待已发请求 */
     running = false;
 
-    noratelimit = mw.config.get('wgUserGroups')?.some((group) => ['sysop', 'bot', 'flood'].includes(group));
+    /** 整轮任务锁，包含获取列表和等待在途请求的阶段 */
+    active = false;
+
+    /** 本轮操作类型，在执行期间保持不变 */
+    operation: 'purge' | 'nulledit' = 'purge';
 
     /** 顶部按钮和标题 */
     $header = $('<header class="okp-header"></header>');
-    $footer = $('<footer class="okp-footer"></footer>');
     $body!: JQuery<HTMLElement>;
-    panelLayout!: OO.ui.PanelLayout;
     closeButton!: OO.ui.ButtonWidget;
     stopButton!: OO.ui.ButtonWidget;
     actionButton!: OO.ui.ButtonWidget;
@@ -61,7 +68,7 @@ $(() => (async () => {
       super.initialize();
 
       // 主体选择区
-      this.panelLayout = new OO.ui.PanelLayout({
+      const panelLayout = new OO.ui.PanelLayout({
         scrollable: false,
         expanded: false,
         padded: true,
@@ -124,7 +131,7 @@ $(() => (async () => {
       });
 
       // 根据用户权限提示
-      const noteText = this.noratelimit ?
+      const noteText = noratelimit ?
         '<b>提醒</b>：在被大量嵌入/链入的页面此工具将会向服务器发送<b>大量请求</b>，请慎重使用！'
         :
         '<b>提醒</b>：您未持有<code>noratelimit</code>权限，清除缓存和零编辑的速率将被分别限制为<u>30次/min</u>和<u>10次/min</u>，请耐心等待。';
@@ -140,7 +147,12 @@ $(() => (async () => {
       helpButton.on('click', () => {
         OO.ui.alert($('<ul id="one-key-purge-help"></ul>').append(
           '<li><b>清除缓存</b>：通常在需要刷新页面内容时使用，例如模板编辑后刷新嵌入了此模板的页面。</li>',
-          `<li><b>零编辑</b>：通常在需要刷新<a href="/Special:链入页面/${PAGENAME}">链入/嵌入页面列表</a>时使用，例如页面移动后清理链入。</li>`,
+          $('<li>').append(
+            $('<b>').text('零编辑'),
+            '：通常在需要刷新',
+            $('<a>').attr('href', mw.util.getUrl(`Special:WhatLinksHere/${PAGENAME}`)).text('链入/嵌入页面列表'),
+            '时使用，例如页面移动后清理链入。',
+          ),
         ), {
           title: '帮助',
           size: 'medium',
@@ -161,13 +173,13 @@ $(() => (async () => {
             this.actionButton.$element,
           ),
         ),
-        this.panelLayout.$element.append(
+        panelLayout.$element.append(
           `<div class="okp-note">${noteText}</div>`,
           typeFiled.$element,
           optionFiled.$element,
           this.progressBar.element,
         ),
-        this.$footer.append(
+        $('<footer class="okp-footer">').append(
           $('<div class="okp-button okp-help-button"/>').append(
             helpButton.$element,
           ),
@@ -176,63 +188,50 @@ $(() => (async () => {
       return this;
     }
 
-    // 根据用户选项获取页面列表
-    async getList() {
+    /** 根据本轮选项获取完整页面列表；任一来源失败时中止本轮。 */
+    async getList(types: string[]) {
       const pageList: string[] = [];
-      try {
-        if (this.typeSelectInput.getValue().includes('link')) {
-          const result = await linkList(PAGENAME);
-          if (result.length > 0) {
-            mw.notify(`获取链接到【${PAGENAME}】的页面列表成功。`);
-          } else {
-            mw.notify(`没有页面链接到【${PAGENAME}】。`);
-          }
-          pageList.push(...result);
+      if (types.includes('link')) {
+        const result = await linkList(PAGENAME);
+        if (result.length > 0) {
+          mw.notify(`获取链接到【${PAGENAME}】的页面列表成功。`);
+        } else {
+          mw.notify(`没有页面链接到【${PAGENAME}】。`);
         }
-        if (this.typeSelectInput.getValue().includes('include')) {
-          const result = await includeList(PAGENAME);
-          if (result.length > 0) {
-            mw.notify(`获取链接到【${PAGENAME}】的页面列表成功。`);
-          } else {
-            mw.notify(`没有页面链接到【${PAGENAME}】。`);
-          }
-          pageList.push(...result);
+        pageList.push(...result);
+      }
+      if (types.includes('include')) {
+        const result = await includeList(PAGENAME);
+        if (result.length > 0) {
+          mw.notify(`获取嵌入【${PAGENAME}】的页面列表成功。`);
+        } else {
+          mw.notify(`没有页面嵌入【${PAGENAME}】。`);
         }
-        if (this.typeSelectInput.getValue().includes('category')) {
-          const result = await categoryMembers(PAGENAME, ['page']);
-          if (result.length > 0) {
-            mw.notify(`获取【${PAGENAME}】的分类成员成功。`);
-          } else {
-            mw.notify(`【${PAGENAME}】内没有成员。`);
-          }
-          pageList.push(...result);
+        pageList.push(...result);
+      }
+      if (types.includes('category')) {
+        const result = await categoryMembers(PAGENAME, ['page']);
+        if (result.length > 0) {
+          mw.notify(`获取【${PAGENAME}】的分类成员成功。`);
+        } else {
+          mw.notify(`【${PAGENAME}】内没有成员。`);
         }
-      } catch (_error) {
-
+        pageList.push(...result);
       }
       return [...new Set(pageList)];
-    }
-
-    // 返回用户所选择的操作
-    get optionType() {
-      return (this.optionRadioSelect.findSelectedItem() as OO.ui.OptionWidget)?.getData();
     }
 
     /**
      * 根据输入的标题和操作情况，更改进度条样式来显示进度
      * @param title 页面标题
-     * @param result 操作结果（success/warn/fail，大小写不敏感）
+     * @param result 操作结果（success/warn/fail）
      * @param err （可选）错误/警告消息
      */
     progressChange(title: string, result: 'success' | 'warn' | 'fail', err = '') {
-      const optionText = this.optionType === 'nulledit' ? '零编辑' : '清除缓存';
+      const optionText = this.operation === 'nulledit' ? '零编辑' : '清除缓存';
       this.progressBar.crawl(title, result);
-      switch (result.toLowerCase()) {
-        case 'success': // 成功且无意外
-          this.complete++;
-          break;
+      switch (result) {
         case 'warn': // 成功但出现意外，目前仅用于编辑产生意外的源代码变动
-          this.complete++;
           this.changeList.push(title);
           break;
         case 'fail': // 失败
@@ -242,43 +241,30 @@ $(() => (async () => {
       }
     }
 
-    // 零编辑
+    /** 零编辑：保持逐页发送的间隔，全部已发请求结算后返回。 */
     async nullEdit(titles: string[]) {
-      for (let index = 0; index < titles.length; index++) {
-        if (!this.running) {
-          break;
-        }
-        const title = titles[index];
+      await runBatches(titles, 1, noratelimit ? 1000 : 6000, () => this.running, async ([title]) => {
         this.progressBar.crawl(title, 'ongoing');
-        api.postWithToken('csrf', {
-          format: 'json',
-          action: 'edit',
-          appendtext: '',
-          watchlist: 'nochange',
-          nocreate: true,
-          title,
-        }).done((data) => {
-          this.progressBar.crawl(title, 'ongoing');
-          if (data.edit.result === 'Success') {
-            if (data.edit.nochange !== undefined) {
-              this.progressChange(title, 'success');
-            } else {
-              this.progressChange(title, 'warn');
-            }
+        try {
+          const data = await request<ApiEditResponse>(api.postWithToken('csrf', defineActionWithToken({
+            format: 'json',
+            formatversion: '2',
+            errorformat: 'plaintext',
+            action: 'edit',
+            appendtext: '',
+            watchlist: 'nochange',
+            nocreate: true,
+            title,
+          })));
+          if (data.edit?.result === 'Success') {
+            this.progressChange(title, data.edit.nochange === true ? 'success' : 'warn');
           } else {
-            this.progressChange(title, 'fail');
+            this.progressChange(title, 'fail', data.edit?.info || data.edit?.code || '接口未确认编辑成功');
           }
-        }).catch((error) => {
-          this.progressChange(title, 'fail', error);
-        });
-        if (index + 1 < titles.length) {
-          if (!this.noratelimit) {
-            await waitInterval(6000);
-          } else {
-            await waitInterval(1000);
-          }
+        } catch (error) {
+          this.progressChange(title, 'fail', error instanceof Error ? error.message : String(error));
         }
-      }
+      });
     }
 
     /**
@@ -286,99 +272,101 @@ $(() => (async () => {
      * @param pageList 页面列表
      */
     async purge(pageList: string[]) {
-      // 分割为5个一批，执行purge
-      for (let i = 0; i < pageList.length; i += 5) {
-        if (!this.running) {
-          break;
-        }
-        const pages = pageList.slice(i, i + 5);
-        // 将准备发送请求的页面标记为进行
+      await runBatches(pageList, 5, noratelimit ? 1000 : 2000, () => this.running, async (pages) => {
         for (const title of pages) {
           this.progressBar.crawl(title, 'ongoing');
         }
-        api.post({
-          format: 'json',
-          action: 'purge',
-          titles: pages.join('|'),
-          forcelinkupdate: true,
-        }).done(({ purge }) => {
-          // 将成功purge的页面标记为完成。其余标记为失败？
-          for (const { title } of purge) {
-            this.progressChange(title, 'success');
+        try {
+          const data = await request<ApiPurgeResponse>(api.post(defineAction({
+            format: 'json',
+            formatversion: '2',
+            errorformat: 'plaintext',
+            action: 'purge',
+            titles: pages,
+            forcelinkupdate: true,
+          }), { timeout: 60000 }));
+          for (const { title, error } of getPurgeResults(pages, data)) {
+            this.progressChange(title, error ? 'fail' : 'success', error);
           }
-        }).catch((error) => {
+        } catch (error) {
           for (const title of pages) {
-            this.progressChange(title, 'fail', error);
-          }
-        });
-        // 如果不是最后一批，根据是否拥有noratelimit权限等待间隔
-        if (i + 5 < pageList.length) {
-          if (!this.noratelimit) {
-            await waitInterval(2000);
-          } else {
-            await waitInterval(1000);
+            this.progressChange(title, 'fail', error instanceof Error ? error.message : String(error));
           }
         }
-      }
+      });
     }
 
-    /** 执行 */
+    /** 锁定本轮参数，等待已发请求结算后汇总，并在所有退出路径恢复界面。 */
     async action() {
-      this.progressBar.clear();
-      if (this.typeSelectInput.getValue().length === 0) {
-        mw.notify('请选择页面类型。');
+      if (this.active) {
+        return;
       }
-
-      // 数据初始化
+      const types = [...this.typeSelectInput.getValue()];
+      if (types.length === 0) {
+        mw.notify('请选择页面类型。');
+        return;
+      }
+      const selected = this.optionRadioSelect.findSelectedItem() as OO.ui.OptionWidget;
+      this.operation = selected?.getData() === 'nulledit' ? 'nulledit' : 'purge';
+      this.progressBar.clear();
       this.failList = [];
       this.changeList = [];
-      this.complete = 0;
       this.running = true;
+      this.active = true;
 
       // 元素控制
       this.$header.addClass('oo-ui-pendingElement-pending');
       this.actionButton.setDisabled(true);
+      this.typeSelectInput.setDisabled(true);
+      this.optionRadioSelect.setDisabled(true);
       this.stopButton.setDisabled(false);
       this.closeButton.$element.hide();
       this.stopButton.$element.show();
 
-      // 获取页面列表
-      const pageList = await this.getList();
+      try {
+        const pageList = await this.getList(types);
+        if (!this.running) {
+          return;
+        }
 
-      if (pageList.length > 0) {
-        mw.notify(`共${pageList.length}个页面，开始执行${this.optionType === 'nulledit' ? '零编辑' : '清除缓存'}……`);
-      }
-      // 添加进度条格子
-      for (const item of pageList) {
-        this.progressBar.addScale(item);
-      }
-      this.updateSize();
+        if (pageList.length > 0) {
+          mw.notify(`共${pageList.length}个页面，开始执行${this.operation === 'nulledit' ? '零编辑' : '清除缓存'}……`);
+        }
+        // 添加进度条格子
+        for (const item of pageList) {
+          this.progressBar.addScale(item);
+        }
+        this.updateSize();
 
-      // 执行操作
-      if (this.optionType === 'nulledit') {
-        await this.nullEdit(pageList);
-      } else {
-        await this.purge(pageList);
-      }
+        // 执行操作
+        if (this.operation === 'nulledit') {
+          await this.nullEdit(pageList);
+        } else {
+          await this.purge(pageList);
+        }
 
-      if (this.failList.length > 0) {
-        OO.ui.alert($(`<div>${this.failList.join('、')}<br>可能页面受到保护，或编辑被过滤器拦截，请手动检查。</div>`), {
-          title: '提示',
-          size: 'medium',
-        });
+        const $summary = $('<div>');
+        if (this.changeList.length > 0) {
+          $summary.append($('<p>').text(`${this.changeList.join('、')}：以上页面被意外更改，请手动撤回或回退。`));
+        }
+        if (this.failList.length > 0) {
+          $summary.append($('<p>').text(`${this.failList.join('、')}：以上页面操作失败或未完整完成，请根据错误提示检查；网络超时时服务器仍可能已经执行。`));
+        }
+        if (this.failList.length > 0 || this.changeList.length > 0) {
+          OO.ui.alert($summary, { title: this.changeList.length > 0 ? '警告' : '提示', size: 'medium' });
+        }
+      } catch (error) {
+        mw.notify(`本轮操作中止：${error instanceof Error ? error.message : String(error)}。`, { type: 'error' });
+      } finally {
+        this.running = false;
+        this.active = false;
+        this.$header.removeClass('oo-ui-pendingElement-pending');
+        this.actionButton.setDisabled(false);
+        this.typeSelectInput.setDisabled(false);
+        this.optionRadioSelect.setDisabled(false);
+        this.closeButton.$element.show();
+        this.stopButton.$element.hide();
       }
-      if (this.changeList.length > 0) {
-        OO.ui.alert($(`<div>${this.changeList.join('、')}。<br>被意外更改，请手动撤回或回退`), {
-          title: '警告',
-          size: 'medium',
-        });
-      }
-
-      // 元素控制
-      this.$header.removeClass('oo-ui-pendingElement-pending');
-      this.actionButton.setDisabled(false);
-      this.closeButton.$element.show();
-      this.stopButton.$element.hide();
     }
   }
 
