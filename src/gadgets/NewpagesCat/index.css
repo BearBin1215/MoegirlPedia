@@ -1,21 +1,63 @@
 #new-page-in-cat {
-    .npic-flex {
-        .oo-ui-fieldLayout-body {
-            display: flex;
+    margin-block: 1em;
+    color: var(--bb-color-base);
+
+    .npic-panel {
+        padding: 1em;
+        border: 1px solid var(--bb-border-subtle);
+        background: var(--bb-background-base);
+    }
+
+    h3 {
+        margin: 0 0 0.5em;
+        padding: 0;
+        font-size: 1.1em;
+    }
+
+    .npic-description {
+        color: var(--bb-color-subtle);
+        font-size: 0.9em;
+    }
+
+    .npic-fields {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1em;
+        align-items: flex-start;
+        margin-block: 1em;
+
+        > .cdx-field {
+            flex: 1 1 9em;
+            min-width: 0;
+            margin: 0;
         }
 
-        .oo-ui-fieldLayout-header {
-            flex: 0 0 5em;
-            margin-right: 0;
+        > .npic-category {
+            flex: 2 1 18em;
         }
 
-        .oo-ui-fieldLayout-field {
-            flex: 1 1 12em;
-            max-width: 28em;
+        > .cdx-button {
+            margin-top: 1.75em;
+        }
+
+        .cdx-label {
+            white-space: nowrap;
+        }
+
+        .cdx-text-input {
+            min-width: 0;
         }
     }
 
-    .oo-ui-buttonWidget {
-        margin: 0.5em 0;
+    .npic-summary {
+        border-top: 1px solid var(--bb-border-subtle);
+
+        h4 {
+            margin-bottom: 0.5em;
+        }
+    }
+
+    .npic-note {
+        margin-bottom: 0;
     }
 }
