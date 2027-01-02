@@ -35,10 +35,21 @@
         margin-top: 1em;
     }
 
-    #diff-result {
+    .textdiff-result {
         padding: 0.2em;
         background: var(--bb-background-base);
         color: var(--bb-color-base);
+    }
+
+    .textdiff-export {
+        position: fixed;
+        top: 0;
+        left: -100000px;
+        pointer-events: none;
+
+        .diff {
+            max-width: none;
+        }
     }
 
     #result-action {
