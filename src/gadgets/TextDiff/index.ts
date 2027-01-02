@@ -1,4 +1,4 @@
-import domtoimage from 'dom-to-image';
+import domtoimage, { type Options } from 'dom-to-image';
 import '@/styles/theme';
 import { pageSource, compare } from '@/utils/api';
 import './index.css';
@@ -11,13 +11,13 @@ $(() => (async () => {
     }
     return;
   }
-  await mw.loader.using(['mediawiki.api', 'oojs-ui', 'mediawiki.notification']);
+  // 由 ResourceLoader 按当前皮肤加载差异样式，避免手工请求缺少 skin 参数而回退到固定浅色。
+  await mw.loader.using(['mediawiki.api', 'oojs-ui', 'mediawiki.notification', 'mediawiki.diff.styles']);
 
   // 获取比较差异
   const textCompare = async (fromtext: string, totext: string) => {
     try {
-      const res = await compare(fromtext, totext);
-      return res;
+      return await compare(fromtext, totext);
     } catch (error) {
       mw.notify(`获取差异失败：${error}`, { type: 'warn' });
     }
@@ -36,7 +36,6 @@ $(() => (async () => {
   $('#mw-notification-area').appendTo('body'); // 使提醒在窗口上层
   mw.config.set('wgCanonicalSpecialPageName', 'TextDiff');
   document.title = '差异比较 - 萌娘百科_万物皆可萌的百科全书';
-  mw.loader.load(`${mw.config.get('wgScriptPath')}/load.php?modules=mediawiki.diff.styles&only=styles`, 'text/css');
   $('.mw-invalidspecialpage').removeClass('mw-invalidspecialpage');
   $('#firstHeading').html('差异比较<div>By BearBin</div>');
   $('#contentSub').remove();
@@ -110,7 +109,7 @@ $(() => (async () => {
     id: 'copy-button',
   });
 
-  const $result = $('<div id="diff-result"></div>');
+  const $result = $('<div id="diff-result" class="textdiff-result"></div>');
 
   const $resultAction = $('<div id="result-action"></div>').append(
     saveButton.$element,
@@ -130,27 +129,48 @@ $(() => (async () => {
     $resultAction,
   );
 
-  // 保存图片
-  const saveImage = () => {
+  /** 在屏幕外按桌面宽度重新排版副本，渲染结束后清理，避免移动端导出两列过窄。 */
+  const renderImage = async <T>(render: (node: Node, options: Options) => Promise<T>): Promise<T> => {
     const result = $result.get(0)!;
-    domtoimage.toJpeg(result, { bgcolor: getComputedStyle(result).backgroundColor }).then((dataUrl) => {
+    const container = document.createElement('div');
+    container.className = 'textdiff-export';
+    container.style.width = `${Math.max(960, result.offsetWidth)}px`;
+    container.setAttribute('aria-hidden', 'true');
+    container.inert = true;
+    const clone = result.cloneNode(true) as HTMLElement;
+    clone.removeAttribute('id');
+    container.append(clone);
+    // 保留站点的祖先选择器和主题变量；仅设置导出参数的 width 不会重排已克隆的后代。
+    result.after(container);
+    try {
+      return await render(clone, { bgcolor: getComputedStyle(clone).backgroundColor });
+    } finally {
+      container.remove();
+    }
+  };
+
+  // 保存图片
+  const saveImage = async () => {
+    try {
+      const dataUrl = await renderImage(domtoimage.toJpeg);
       const link = document.createElement('a');
       link.download = 'image.jpg';
       link.href = dataUrl;
       link.click();
-    });
+    } catch (error) {
+      mw.notify(`保存图片失败：${error}`, { type: 'warn' });
+    }
   };
 
   // 复制图片至剪贴板
-  const copyImage = () => {
-    const result = $result.get(0)!;
-    domtoimage.toBlob(result, { bgcolor: getComputedStyle(result).backgroundColor }).then((blob) => {
-      navigator.clipboard.write([new ClipboardItem({ 'image/png': blob! })]).then(() => {
-        mw.notify('复制成功');
-      }, (error) => {
-        mw.notify(`复制失败：${error}`, { type: 'warn' });
-      });
-    });
+  const copyImage = async () => {
+    try {
+      const blob = await renderImage(domtoimage.toBlob);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      mw.notify('复制成功');
+    } catch (error) {
+      mw.notify(`复制失败：${error}`, { type: 'warn' });
+    }
   };
 
   // 通过页面获取源代码按钮
@@ -182,11 +202,7 @@ $(() => (async () => {
     submitButton.setDisabled(false);
   });
 
-  saveButton.on('click', () => {
-    saveImage();
-  });
+  saveButton.on('click', saveImage);
 
-  copyButton.on('click', () => {
-    copyImage();
-  });
+  copyButton.on('click', copyImage);
 })());
